@@ -80,5 +80,7 @@ class AuthorizationPort(Protocol):
 
     def is_authorized(self, target_url: str) -> bool:
         """True iff a valid (approved, non-expired) authorization record exists
-        for this exact target."""
+        for this exact target. The gate passes GateContext.authorized_target —
+        the string exactly as the human authorized it (NOT the scheme'd
+        scope-check form), because the store matches exactly."""
         ...

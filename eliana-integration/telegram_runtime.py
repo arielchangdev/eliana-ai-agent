@@ -26,6 +26,16 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("eliana.telegram")
 
 
+def _gate_audit_sink(record: dict) -> None:
+    """GuardrailGate audit sink: one INFO line per ALLOW/DENY so every gate
+    decision (and the DENY reason) lands in journald. Without it a denied step
+    was invisible — the live "agent never ran a tool" failure had no trace.
+    stdlib logger => %-style args only (never structlog-style kwargs)."""
+    logger.info("gate_decision outcome=%s tool=%s reason=%s",
+                record.get("outcome"), record.get("tool_name"),
+                record.get("reason") or "-")
+
+
 def _normalize_scope_target(target: str) -> str:
     """Add an https:// scheme to a bare host/IP so the GuardrailGate's scope
     check works. is_target_in_scope() uses urlparse(), which returns
@@ -176,12 +186,12 @@ class TelegramRuntime:
         # feature flag ELIANA_AGENT__LOOP_ENABLED (default OFF) selects the path.
         # When ON, the agent path internally falls back to the legacy GATED path
         # on PlannerUnavailable (fail-closed to a gated path, never raw exec).
+        # BOTH branches receive the RAW string the human typed/authorized: it is
+        # the key the authorization store matches exactly (legacy scan() and the
+        # agent fallback look it up as-is). The agent path derives the scheme'd
+        # scope-check form itself, where it builds the goal.
         if self._agent_loop_enabled() and self._agent is not None:
-            # Agent path: GateContext.target_url must carry a scheme so the gate's
-            # scope check passes for a bare IP (the tool-facing target is stripped
-            # back to a bare host in _do_recon). scope.domains keeps the bare host.
-            agent_target = _normalize_scope_target(target)
-            await self._start_agent_assessment(update, chat_id, agent_target, scope)
+            await self._start_agent_assessment(update, chat_id, target, scope)
         else:
             # Legacy path normalizes internally in scanner.scan — pass raw target
             # unchanged (blast radius control: we do not alter legacy behavior).
@@ -244,7 +254,13 @@ class TelegramRuntime:
         legacy gated path. Reports results to the chat (honest)."""
         from agent_core.models import AssessmentGoal
         from agent_core.planning_loop import PLANNER_UNAVAILABLE_REASON
-        goal = AssessmentGoal(target_url=target, scope=scope,
+        # `target` is the RAW authorized string. Two forms are derived here, once:
+        #   target_url        -> scheme'd, for the gate's scope check (urlparse)
+        #   authorized_target -> raw, for the exact-match authorization lookup
+        # (_do_recon strips the scheme again for the tool.) Fallbacks below keep
+        # using the raw `target`.
+        goal = AssessmentGoal(target_url=_normalize_scope_target(target),
+                              authorized_target=target, scope=scope,
                               description="assess web_app attack surface")
         try:
             outcome = await self._agent["loop"].run(goal)
@@ -658,7 +674,7 @@ def build_subsystems():
             mcp = ElianaMCPServer(scan_engine=engine,
                                   attack_mapper=map_finding_to_attack,
                                   memory=assessment_memory)
-            gate = GuardrailGate()
+            gate = GuardrailGate(audit_sink=_gate_audit_sink)
             planner_model = os.environ.get("ELIANA_AGENT__MODEL", "llama3.2:3b")
             planner = LocalPlannerLLM(base_url=base_url, model=planner_model)
             mem_adapter = MemoryAdapter(assessment_memory)

@@ -38,10 +38,17 @@ class AssessmentGoal:
     scope: ProgramScope                   # reused from app.bounty.models
     description: str = ""                 # e.g. "assess web_app attack surface"
     max_steps: int = 12
+    # The EXACT string the human authorized (what /authorize recorded). The
+    # authorization store matches it exactly, so the gate must look it up in this
+    # form — NOT in the scheme'd `target_url` used for the scope check. Empty =>
+    # falls back to target_url (callers that never normalize are unaffected).
+    authorized_target: str = ""
 
     def __post_init__(self) -> None:
         if self.max_steps < 1:
             raise ValueError("AssessmentGoal.max_steps must be >= 1")
+        if not self.authorized_target:
+            object.__setattr__(self, "authorized_target", self.target_url)
 
 
 @dataclass(frozen=True)
@@ -97,9 +104,16 @@ class GateDecision:
 
 @dataclass(frozen=True)
 class GateContext:
-    target_url: str
+    target_url: str                       # scope-check form (carries a scheme: urlparse needs one)
     scope: ProgramScope
     authorizer: "object"                  # AuthorizationPort (ports.py); avoids import cycle
+    # Authorization-lookup form: the exact string the human authorized. Empty =>
+    # falls back to target_url. Set once from the goal; the planner cannot touch it.
+    authorized_target: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.authorized_target:
+            object.__setattr__(self, "authorized_target", self.target_url)
 
 
 # --------------------------------------------------------------------------- #

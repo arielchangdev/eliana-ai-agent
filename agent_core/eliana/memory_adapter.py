@@ -63,7 +63,7 @@ class MemoryAdapter:
         try:
             return list(self._memory.recall_focus_hints(
                 self._goal_target_type(goal),
-                query=goal.description or goal.target_url))
+                query=goal.description or goal.authorized_target))
         except Exception:  # noqa: BLE001 - memory is advisory; never break planning
             return []
 
@@ -77,7 +77,7 @@ class MemoryAdapter:
         try:
             raw = self._memory.recommend_priority_tools(
                 self._goal_target_type(goal),
-                query=goal.description or goal.target_url)
+                query=goal.description or goal.authorized_target)
         except Exception:  # noqa: BLE001
             return []
         # clamp: keep only permitted tool names, preserve recommended order,
@@ -102,7 +102,7 @@ class MemoryAdapter:
             return
         try:
             self._memory.record_assessment(
-                target=goal.target_url,
+                target=goal.authorized_target,   # same string legacy records (raw, as authorized)
                 target_type=self._goal_target_type(goal),
                 tools_used=list(tools_used or []),
                 findings=list(findings or []),

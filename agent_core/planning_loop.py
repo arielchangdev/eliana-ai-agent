@@ -98,7 +98,8 @@ class PlanningLoop:
         trace = DecisionTrace(goal=goal)
         findings: list[dict] = []
         ctx = GateContext(target_url=goal.target_url, scope=goal.scope,
-                          authorizer=self._authorizer)
+                          authorizer=self._authorizer,
+                          authorized_target=goal.authorized_target)
 
         # progress invariant: hard cap on iterations = the step budget
         budget = min(goal.max_steps, self._max_steps)

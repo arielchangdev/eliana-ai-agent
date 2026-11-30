@@ -113,6 +113,22 @@ def test_observation_and_outcome_shape():
     assert outcome.stopped_reason == "step budget reached"
 
 
+def test_authorized_target_defaults_to_target_url_and_can_differ():
+    """authorized_target falls back to target_url (old callers unaffected) and can
+    carry a different, raw authorized string on both GateContext and the goal."""
+    ctx = GateContext(target_url="https://198.51.100.9", scope=_scope(),
+                      authorizer=object())
+    assert ctx.authorized_target == "https://198.51.100.9"
+    ctx2 = GateContext(target_url="https://198.51.100.9", scope=_scope(),
+                       authorizer=object(), authorized_target="198.51.100.9")
+    assert ctx2.target_url == "https://198.51.100.9"
+    assert ctx2.authorized_target == "198.51.100.9"
+    g = AssessmentGoal(target_url="https://198.51.100.9", scope=_scope(),
+                       authorized_target="198.51.100.9")
+    assert g.authorized_target == "198.51.100.9"
+    assert AssessmentGoal(target_url="x.example", scope=_scope()).authorized_target == "x.example"
+
+
 def test_gate_context_holds_scope_and_target():
     ctx = GateContext(target_url="https://app.example.com", scope=_scope(),
                       authorizer=object())

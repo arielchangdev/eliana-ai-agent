@@ -97,7 +97,7 @@ class GuardrailGate:
           1. tool resolves to a ScanTool in _AUTO_ORCHESTRATION_TOOLS
              (so sqlmap / exploitation / unknown tools => DENY)
           2. is_target_in_scope(ctx.target_url, ctx.scope) is True
-          3. ctx.authorizer.is_authorized(ctx.target_url) is True
+          3. ctx.authorizer.is_authorized(ctx.authorized_target) is True
           4. arguments FORCED to _EVAL_MODE_ARGS[tool] (planner args discarded,
              never merged)
         """
@@ -111,9 +111,13 @@ class GuardrailGate:
         if not is_target_in_scope(ctx.target_url, ctx.scope):
             return self._deny(call, f"target not in scope: {ctx.target_url}")
 
-        # 3. explicit, non-expired human authorization record (reused via port)
-        if not ctx.authorizer.is_authorized(ctx.target_url):
-            return self._deny(call, f"no valid authorization for: {ctx.target_url}")
+        # 3. explicit, non-expired human authorization record (reused via port).
+        #    Looked up by the EXACT string the human authorized
+        #    (ctx.authorized_target), not the scheme'd scope-check form — the
+        #    store matches exactly, and the two forms differ for a bare target.
+        if not ctx.authorizer.is_authorized(ctx.authorized_target):
+            return self._deny(
+                call, f"no valid authorization for: {ctx.authorized_target}")
 
         # 4. arguments are FORCED to the eval-mode allowlist — planner-supplied
         #    flags are discarded and replaced, never merged.

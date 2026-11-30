@@ -267,7 +267,8 @@ def test_bare_ip_goal_gate_allows_after_normalization():
     norm = _load_normalizer()
     gate = GuardrailGate()
     # agent path builds scope from the bare host, target_url from the normalized
-    ctx = GateContext(target_url=norm(BARE_IP), scope=IP_SCOPE,
+    ctx = GateContext(target_url=norm(BARE_IP), authorized_target=BARE_IP,
+                      scope=IP_SCOPE,
                       authorizer=_authorizer_ok())
     gd = gate.check(ToolCall("nmap", {}), ctx)
     assert gd.outcome == GateOutcome.ALLOW, (
@@ -282,7 +283,8 @@ def test_bare_ip_run_tool_receives_bare_host_not_url():
     spy = SpyScanEngine(norm(BARE_IP))   # expects bare host 198.51.100.32
     srv = ElianaMCPServer(scan_engine=spy)
     gate = GuardrailGate()
-    ctx = GateContext(target_url=norm(BARE_IP), scope=IP_SCOPE,
+    ctx = GateContext(target_url=norm(BARE_IP), authorized_target=BARE_IP,
+                      scope=IP_SCOPE,
                       authorizer=_authorizer_ok())
     gd = gate.check(ToolCall("nmap", {}), ctx)
     assert gd.outcome == GateOutcome.ALLOW
