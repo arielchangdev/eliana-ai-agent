@@ -262,6 +262,25 @@ class TelegramRuntime:
         goal = AssessmentGoal(target_url=_normalize_scope_target(target),
                               authorized_target=target, scope=scope,
                               description="assess web_app attack surface")
+        # Connect the SSH channel to the scan host BEFORE the loop, exactly as
+        # legacy AuthorizedScanner.scan() does before scanning. Connection
+        # management stays here (the orchestrator), not in the tool layer. If the
+        # scan host is unreachable, say so and stop: the legacy fallback needs the
+        # same connection and would only fail the same way.
+        try:
+            await self._ensure_ssh_connected()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("agent run not started, scan host unreachable: %s: %s",
+                           type(exc).__name__, exc)
+            self._running_assessments.pop(str(chat_id), None)
+            try:
+                await self._app.bot.send_message(
+                    chat_id=int(chat_id),
+                    text=(f"⚠️ 無法連線到掃描主機，agent 評估未開始"
+                          f"（{type(exc).__name__}: {exc}）。"))
+            except Exception as send_exc:  # noqa: BLE001
+                logger.warning("scan-host notice send failed: %s", send_exc)
+            return
         try:
             outcome = await self._agent["loop"].run(goal)
         except asyncio.CancelledError:
@@ -275,8 +294,9 @@ class TelegramRuntime:
         except Exception as exc:  # noqa: BLE001
             # any unexpected agent-path error -> fall back to the gated legacy path
             logger.warning("agent path error, falling back to legacy: %s", exc)
-            await self._fallback_to_legacy(update, chat_id, target, scope,
-                                           reason=str(exc))
+            await self._fallback_to_legacy(
+                update, chat_id, target, scope,
+                reason=f"{type(exc).__name__}: {exc}")
             return
         finally:
             self._running_assessments.pop(str(chat_id), None)
@@ -284,7 +304,8 @@ class TelegramRuntime:
         # planner unavailable -> fail closed to the legacy GATED path
         if outcome.stopped_reason == PLANNER_UNAVAILABLE_REASON:
             await self._fallback_to_legacy(update, chat_id, target, scope,
-                                           reason="planner unavailable")
+                                           reason="planner unavailable",
+                                           planner_unavailable=True)
             return
 
         # Persist the agent run to bounty.db (live-wiring Task 6.2) so the
@@ -330,14 +351,44 @@ class TelegramRuntime:
             # is diagnosable instead of a bare "failed" with no cause
             logger.warning("agent result send failed: %s", exc)
 
+    async def _ensure_ssh_connected(self) -> None:
+        """Connect the SSH channel to the scan host if it is not connected yet.
+
+        Mirrors the explicit connect in legacy AuthorizedScanner.scan(): the
+        scanner and the agent's MCP server share ONE ScanEngine (and its
+        `_ssh` channel), built in build_subsystems. Without this, the agent's
+        first ScanEngine.run_tool raised SSHConnectionError("...call connect()
+        first") because nothing had connected the channel. No channel configured
+        (no engine / no _ssh) is tolerated: nothing to connect.
+        """
+        ssh = getattr(getattr(self._scanner, "_engine", None), "_ssh", None)
+        if ssh is None:
+            return
+        try:
+            connected = ssh.is_connected
+        except Exception:  # noqa: BLE001
+            connected = False
+        if not connected:
+            logger.info("connecting_ssh_before_agent_run")
+            await ssh.connect()
+
     async def _fallback_to_legacy(self, update, chat_id, target, scope,
-                                  reason: str) -> None:
+                                  reason: str,
+                                  planner_unavailable: bool = False) -> None:
         """Fail-closed fallback: run the legacy GATED path when the agent path
-        cannot proceed. Never raw execution — build_phased_profile is gated."""
+        cannot proceed. Never raw execution — build_phased_profile is gated.
+
+        `planner_unavailable` is True ONLY for a real PlannerUnavailable outcome
+        (the local model endpoint is down). Any other agent-path exception gets
+        its actual cause in the notice instead of a misleading "planner
+        unavailable"."""
+        if planner_unavailable:
+            notice = f"ℹ️ agent 規劃不可用（{reason}），退回既有閘門評估流程。"
+        else:
+            notice = f"⚠️ agent 評估執行失敗（{reason}），退回既有閘門評估流程。"
         try:
             await self._app.bot.send_message(
-                chat_id=int(chat_id),
-                text=(f"ℹ️ agent 規劃不可用（{reason}），退回既有閘門評估流程。"))
+                chat_id=int(chat_id), text=notice)
         except Exception:
             pass
         from app.bounty.scanner import build_phased_profile
