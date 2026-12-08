@@ -64,7 +64,12 @@ class LocalPlannerLLM:
         base_url: str = _DEFAULT_BASE_URL,
         model: str = _DEFAULT_MODEL,
         timeout: float = 120.0,
+        keep_alive: str = "35m",
     ) -> None:
+        # keep_alive must exceed the longest tool run (hard tool timeout 1800 s),
+        # otherwise Ollama unloads the model between planner calls and every
+        # decision pays a CPU cold-load.
+        self._keep_alive = keep_alive
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._timeout = timeout
@@ -106,6 +111,7 @@ class LocalPlannerLLM:
             "model": self._model,
             "stream": False,
             "format": "json",
+            "keep_alive": self._keep_alive,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": self._build_user_prompt(state)},

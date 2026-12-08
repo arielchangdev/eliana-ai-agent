@@ -21,6 +21,7 @@ tool path.
 """
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from . import trace_registry
@@ -37,6 +38,8 @@ from .models import (
     StepRecord,
     ToolCall,
 )
+
+logger = logging.getLogger("eliana.agent_loop")
 
 # Fail-closed sentinel reason when the on-box planner is unreachable.
 PLANNER_UNAVAILABLE_REASON = "planner unavailable"
@@ -124,6 +127,9 @@ class PlanningLoop:
                 # Planner unavailable (e.g. PlannerUnavailable) -> FAIL CLOSED.
                 # Never fall back to an ungated or raw tool path.
                 if _is_planner_unavailable(exc):
+                    logger.warning(
+                        "planner_unavailable step=%d exc_type=%s cause=%s",
+                        step_index, type(exc).__name__, exc)
                     return AssessmentOutcome(
                         findings=findings, trace=trace,
                         stopped_reason=PLANNER_UNAVAILABLE_REASON)
