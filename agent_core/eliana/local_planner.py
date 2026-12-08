@@ -40,6 +40,14 @@ logger = logging.getLogger("eliana.planner")
 
 _DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 _DEFAULT_MODEL = "llama3.2:3b"   # probe-decided default (see design)
+# Ollama's default context is 4096 tokens. A prompt past it is truncated from
+# the front, which also discards the prefix cache, so the whole prompt is
+# re-evaluated on CPU (the 2026-12-08 timeout). 8192 = 2x headroom; the bounded
+# summary below keeps the prompt far smaller than either value.
+_DEFAULT_NUM_CTX = 8192
+
+_SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
+_MAX_ATTACK_IDS_SHOWN = 8
 
 _SYSTEM_PROMPT = (
     "You are an authorized security ASSESSMENT planner. You pick the SINGLE next "
@@ -56,6 +64,79 @@ class PlannerUnavailable(RuntimeError):
     closed on this — it never fabricates a decision or calls a cloud model."""
 
 
+def _scan_tool_names(available_tools) -> list[str]:
+    """Names the planner can actually propose: the `tool` enum inside each
+    ToolSpec's input schema (recon_scan carries the 8 eval-mode scan tools).
+    Read from the published schemas, so this layer adds no allowlist of its own;
+    the gate still decides. Empty when no spec carries such an enum."""
+    names: list[str] = []
+    for spec in available_tools or []:
+        schema = getattr(spec, "input_schema", None) or {}
+        enum = ((schema.get("properties") or {}).get("tool") or {}).get("enum")
+        if isinstance(enum, (list, tuple)):
+            for n in enum:
+                n = str(n).strip().lower()
+                if n and n not in names:
+                    names.append(n)
+    return names
+
+
+def _summarize_findings(findings: list[dict], steps_taken) -> list[str]:
+    """Bounded per-tool summary for the prompt: one line per tool, so the size
+    depends on the number of distinct tools, not on how many findings piled up.
+
+    Shown: run count, finding count, distinct count, ATT&CK-classified count,
+    severity distribution and ATT&CK technique ids. title / affected_endpoint
+    are used ONLY as part of an internal key to count distinct findings; their
+    text never enters the output. Raw payloads are not present in the input."""
+    runs: dict[str, int] = {}
+    for step in steps_taken or []:
+        obs = getattr(step, "observation", None)
+        if obs is None:
+            continue          # gate-denied or STOP step: no tool ran
+        name = str(getattr(obs, "tool_name", "") or "").strip().lower()
+        name = name or "unknown"
+        runs[name] = runs.get(name, 0) + 1
+
+    per_tool: dict[str, dict] = {}
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        tool = str(f.get("tool") or "unattributed").strip().lower()
+        t = per_tool.setdefault(tool, {"total": 0, "attack": 0, "sev": {},
+                                       "ids": set(), "keys": set()})
+        t["total"] += 1
+        sev = str(f.get("severity") or "unknown").strip().lower()
+        t["sev"][sev] = t["sev"].get(sev, 0) + 1
+        tech = f.get("attack_technique_id")
+        if tech:
+            t["attack"] += 1
+            t["ids"].add(str(tech))
+        t["keys"].add((sev, f.get("title"), f.get("affected_endpoint"), tech))
+
+    lines: list[str] = []
+    for tool in list(runs) + [t for t in per_tool if t not in runs]:
+        n_runs = runs.get(tool, 0)
+        t = per_tool.get(tool)
+        head = f"- {tool}: ran {n_runs} time(s)"
+        if t is None:
+            lines.append(f"{head}; 0 finding(s).")
+            continue
+        sev_order = [s for s in _SEVERITY_ORDER if s in t["sev"]] + sorted(
+            s for s in t["sev"] if s not in _SEVERITY_ORDER)
+        sev_txt = ", ".join(f"{s}={t['sev'][s]}" for s in sev_order)
+        ids = sorted(t["ids"])
+        ids_txt = ", ".join(ids[:_MAX_ATTACK_IDS_SHOWN])
+        if len(ids) > _MAX_ATTACK_IDS_SHOWN:
+            ids_txt += f" (+{len(ids) - _MAX_ATTACK_IDS_SHOWN} more)"
+        line = (f"{head}; {t['total']} finding(s), {len(t['keys'])} distinct; "
+                f"{t['attack']} with ATT&CK classification; severity: {sev_txt}")
+        if ids_txt:
+            line += f"; ATT&CK ids: {ids_txt}"
+        lines.append(line + ".")
+    return lines
+
+
 class LocalPlannerLLM:
     """PlannerLLM implementation over a local Ollama chat endpoint."""
 
@@ -65,7 +146,9 @@ class LocalPlannerLLM:
         model: str = _DEFAULT_MODEL,
         timeout: float = 120.0,
         keep_alive: str = "35m",
+        num_ctx: int = _DEFAULT_NUM_CTX,
     ) -> None:
+        self._num_ctx = int(num_ctx)
         # keep_alive must exceed the longest tool run (hard tool timeout 1800 s),
         # otherwise Ollama unloads the model between planner calls and every
         # decision pays a CPU cold-load.
@@ -76,25 +159,29 @@ class LocalPlannerLLM:
 
     # -- prompt construction -------------------------------------------- #
     def _build_user_prompt(self, state: PerceivedState) -> str:
-        tool_names = [t.name for t in state.available_tools]
+        scan_tools = _scan_tool_names(state.available_tools)
+        if scan_tools:
+            tools_line = f"Available scan tools: {', '.join(scan_tools)}."
+        else:
+            # no schema enum published: fall back to the spec names
+            tools_line = f"Available tools: {[t.name for t in state.available_tools]}."
         lines = [
             f"Goal: {state.goal.description or 'assess the target attack surface'}.",
             f"Target: {state.goal.target_url}.",
-            f"Available tools: {tool_names}.",
+            tools_line,
         ]
         if state.priority_tools:
             lines.append(f"Priority tools (from prior experience): "
                          f"{state.priority_tools}.")
         if state.memory_hints:
             lines.append("PRIOR EXPERIENCE HINTS: " + " ".join(state.memory_hints))
-        if state.findings_so_far:
-            # severity + ATT&CK label only; never raw payloads
-            summary = [
-                {"severity": f.get("severity"),
-                 "attack_technique_id": f.get("attack_technique_id")}
-                for f in state.findings_so_far
-            ]
-            lines.append(f"Findings so far: {summary}.")
+        # Per-tool counts only (bounded); never one entry per finding, never
+        # title / endpoint / payload text. The loop's full findings list is not
+        # touched here: this only shapes the prompt text.
+        summary = _summarize_findings(state.findings_so_far, state.steps_taken)
+        if summary:
+            lines.append("Findings so far (summary by tool):")
+            lines.extend(summary)
         else:
             lines.append("Findings so far: none yet.")
         lines.append(f"Steps taken: {len(state.steps_taken)} "
@@ -112,6 +199,7 @@ class LocalPlannerLLM:
             "stream": False,
             "format": "json",
             "keep_alive": self._keep_alive,
+            "options": {"num_ctx": self._num_ctx},
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": self._build_user_prompt(state)},
